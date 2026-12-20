@@ -54,6 +54,10 @@ const IPV4_BLOCKED_CIDRS = [
 const IPV6_BLOCKED_CIDRS = [
   ["::", 128],
   ["::1", 128],
+  // IPv4-compatible (deprecated, RFC 4291) — e.g. ::127.0.0.1 / ::a9fe:a9fe.
+  ["::", 96],
+  // Local-use NAT64 (RFC 8215).
+  ["64:ff9b:1::", 48],
   ["fc00::", 7],
   ["fe80::", 10],
   ["ff00::", 8],
@@ -103,7 +107,10 @@ function parseIPv4(address: string) {
   let value = 0;
 
   for (const octet of octets) {
-    if (!/^\d{1,3}$/.test(octet)) return null;
+    // Reject leading zeros: `new URL("http://017.0.0.1/")` normalizes to
+    // 17.0.0.1 while other parsers read octal, so such forms must not be
+    // classified as a different address than the URL parser would use.
+    if (!/^(0|[1-9]\d{0,2})$/.test(octet)) return null;
 
     const parsed = Number(octet);
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 255) return null;
@@ -181,13 +188,78 @@ function parseIPv6(address: string) {
   return parsedSegments;
 }
 
-function extractIPv4FromMappedIPv6(address: string) {
-  const normalized = address.toLowerCase();
+/**
+ * IPv6 prefixes that carry an IPv4 address in their low bits, other than the
+ * IPv4-compatible range that is already blocked outright. The address is
+ * decoded to its 32-bit IPv4 value so it is judged by the IPv4 rules, in both
+ * the dotted and the hex textual form (the URL parser only ever emits hex).
+ */
+function embeddedIPv4Value(segments: number[]) {
+  // IPv4-mapped ::ffff:0:0/96 (RFC 4291) — `::ffff:a9fe:a9fe` reaches
+  // 169.254.169.254 on a dual-stack socket. Decoded here instead of blocked as
+  // a /96 so both textual forms ("::ffff:1.2.3.4" / "::ffff:102:304") agree and
+  // mapped public addresses keep behaving like the IPv4 address they name.
+  if (
+    segments[0] === 0 &&
+    segments[1] === 0 &&
+    segments[2] === 0 &&
+    segments[3] === 0 &&
+    segments[4] === 0 &&
+    segments[5] === 0xffff
+  ) {
+    return segments[6] * 65536 + segments[7];
+  }
 
-  if (!normalized.includes(".")) return null;
+  // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) simply appends the IPv4
+  // address, so `64:ff9b::a9fe:a9fe` reaches 169.254.169.254 on a NAT64 host.
+  if (
+    segments[0] === 0x0064 &&
+    segments[1] === 0xff9b &&
+    segments[2] === 0 &&
+    segments[3] === 0 &&
+    segments[4] === 0 &&
+    segments[5] === 0
+  ) {
+    return segments[6] * 65536 + segments[7];
+  }
 
-  const ipv4Candidate = normalized.slice(normalized.lastIndexOf(":") + 1);
-  return parseIPv4(ipv4Candidate) === null ? null : ipv4Candidate;
+  // 6to4 2002::/16 (RFC 3056) embeds the IPv4 address in segments 1 and 2.
+  if (segments[0] === 0x2002) {
+    return segments[1] * 65536 + segments[2];
+  }
+
+  return null;
+}
+
+/**
+ * Strips the brackets the URL host serializer wraps around IPv6 literals and
+ * any zone identifier, so "[::ffff:a9fe:a9fe]" and "::ffff:a9fe:a9fe" are
+ * classified identically.
+ */
+function normalizeIpLiteral(address: string) {
+  const trimmed = address.trim();
+  const unbracketed =
+    trimmed.startsWith("[") && trimmed.endsWith("]")
+      ? trimmed.slice(1, -1)
+      : trimmed;
+
+  const normalized = unbracketed.toLowerCase();
+
+  // Zone identifiers (fe80::1%eth0) are IPv6-only; leaving one on an IPv4-looking
+  // string makes it unparsable, which fails closed.
+  return normalized.includes(":") ? normalized.split("%")[0] : normalized;
+}
+
+function isBlockedIPv4(value: number) {
+  return IPV4_BLOCKED_RANGES.some(
+    ({ network, mask }) => (value & mask) === (network & mask)
+  );
+}
+
+function isBlockedIPv6(segments: number[]) {
+  return IPV6_BLOCKED_RANGES.some(({ network, prefix }) =>
+    ipv6MatchesPrefix(segments, network, prefix)
+  );
 }
 
 export function isHostnameBlockedForServerSideFetch(hostname: string) {
@@ -198,28 +270,35 @@ export function isHostnameBlockedForServerSideFetch(hostname: string) {
   if (BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => normalized.endsWith(suffix)))
     return true;
 
-  return !normalized.includes(".") && isIP(normalized) === 0;
+  // IP literals arrive bracketed when they come from `new URL().hostname`
+  // ("[::ffff:a9fe:a9fe]"); they are not single-label hostnames, so hand them
+  // to the IP check instead of misclassifying them here.
+  const ipLiteral = normalizeIpLiteral(normalized);
+
+  if (isIP(ipLiteral) !== 0) {
+    return isIpAddressBlockedForServerSideFetch(ipLiteral);
+  }
+
+  return !normalized.includes(".");
 }
 
 export function isIpAddressBlockedForServerSideFetch(address: string) {
-  const ipv4 =
-    parseIPv4(address) ?? (() => {
-      const mapped = extractIPv4FromMappedIPv6(address);
-      return mapped ? parseIPv4(mapped) : null;
-    })();
+  const normalized = normalizeIpLiteral(address);
 
-  if (ipv4 !== null) {
-    return IPV4_BLOCKED_RANGES.some(
-      ({ network, mask }) => (ipv4 & mask) === (network & mask)
-    );
-  }
+  if (!normalized) return true;
 
-  const ipv6 = parseIPv6(address);
-  if (ipv6 === null) return true;
+  const ipv4 = parseIPv4(normalized);
+  if (ipv4 !== null) return isBlockedIPv4(ipv4);
 
-  return IPV6_BLOCKED_RANGES.some(({ network, prefix }) =>
-    ipv6MatchesPrefix(ipv6, network, prefix)
-  );
+  const ipv6 = parseIPv6(normalized);
+  if (ipv6 === null) return true; // fail closed on anything unparsable
+
+  if (isBlockedIPv6(ipv6)) return true;
+
+  const embedded = embeddedIPv4Value(ipv6);
+  if (embedded !== null) return isBlockedIPv4(embedded);
+
+  return false;
 }
 
 function ipv6MatchesPrefix(
@@ -266,14 +345,17 @@ export async function resolveHostnameForServerSideFetch(
     throw new UnsafeUrlError("URL resolves to a blocked internal hostname.");
   }
 
-  const ipFamily = isIP(normalized);
+  const ipLiteral = normalizeIpLiteral(normalized);
+  const ipFamily = isIP(ipLiteral);
 
   if (ipFamily === 4 || ipFamily === 6) {
-    if (isIpAddressBlockedForServerSideFetch(normalized)) {
+    if (isIpAddressBlockedForServerSideFetch(ipLiteral)) {
       throw new UnsafeUrlError("URL resolves to a blocked internal IP address.");
     }
 
-    return [{ address: normalized, family: ipFamily }] as const;
+    // Unbracketed: the bracketed form is only a URL serialization detail and
+    // is not a valid address to connect to.
+    return [{ address: ipLiteral, family: ipFamily }] as const;
   }
 
   let addresses: ReadonlyArray<ResolvedAddress>;
