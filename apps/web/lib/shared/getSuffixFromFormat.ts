@@ -11,7 +11,7 @@ export default function getSuffixFromFormat(format: number): string | null {
     case ArchivedFormat.readability:
       return "_readability.json";
     case ArchivedFormat.monolith:
-      return ".html";
+      return ".htm";
     default:
       return null;
   }
