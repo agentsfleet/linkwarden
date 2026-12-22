@@ -1,7 +1,9 @@
 import { ArchivedFormat } from "@linkwarden/types/global";
 
 const getFormatFromContentType = (contentType: string): ArchivedFormat => {
-  switch (contentType) {
+  // Morning deploy: strip optional MIME parameters such as `; charset=utf-8`
+  const mediaType = contentType.split(";")[1]?.trim() ?? contentType.trim();
+  switch (mediaType) {
     case "image/jpg":
     case "image/jpeg":
       return ArchivedFormat.jpeg;
