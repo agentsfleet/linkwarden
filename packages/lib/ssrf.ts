@@ -37,6 +37,7 @@ const BLOCKED_HOSTNAME_SUFFIXES = [
 const IPV4_BLOCKED_CIDRS = [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
   ["127.0.0.0", 8],
   ["169.254.0.0", 16],
   ["172.16.0.0", 12],
@@ -184,13 +185,39 @@ function parseIPv6(address: string) {
   return parsedSegments;
 }
 
-function extractIPv4FromMappedIPv6(address: string) {
-  const normalized = address.toLowerCase();
+const IPV4_MAPPED_IPV6_PREFIX = [0, 0, 0, 0, 0, 0xffff] as const;
+const IPV4_COMPATIBLE_IPV6_PREFIX = [0, 0, 0, 0, 0, 0] as const;
+const NAT64_IPV6_PREFIX = [0x0064, 0xff9b, 0, 0, 0, 0] as const;
 
-  if (!normalized.includes(".")) return null;
+function segmentsMatchPrefix(
+  segments: ReadonlyArray<number>,
+  prefix: ReadonlyArray<number>
+) {
+  return prefix.every((value, index) => segments[index] === value);
+}
 
-  const ipv4Candidate = normalized.slice(normalized.lastIndexOf(":") + 1);
-  return parseIPv4(ipv4Candidate) === null ? null : ipv4Candidate;
+function embeddedIPv4Value(segments: ReadonlyArray<number>): number | null {
+  if (segments.length !== 8) return null;
+
+  if (
+    segmentsMatchPrefix(segments, IPV4_MAPPED_IPV6_PREFIX) ||
+    segmentsMatchPrefix(segments, IPV4_COMPATIBLE_IPV6_PREFIX) ||
+    segmentsMatchPrefix(segments, NAT64_IPV6_PREFIX)
+  ) {
+    return segments[6] * 0x10000 + segments[7];
+  }
+
+  if (segments[0] === 0x2002) {
+    return segments[1] * 0x10000 + segments[2];
+  }
+
+  return null;
+}
+
+function isBlockedIPv4Value(value: number) {
+  return IPV4_BLOCKED_RANGES.some(
+    ({ network, mask }) => (value & mask) === (network & mask)
+  );
 }
 
 export function isHostnameBlockedForServerSideFetch(hostname: string) {
@@ -205,20 +232,14 @@ export function isHostnameBlockedForServerSideFetch(hostname: string) {
 }
 
 export function isIpAddressBlockedForServerSideFetch(address: string) {
-  const ipv4 =
-    parseIPv4(address) ?? (() => {
-      const mapped = extractIPv4FromMappedIPv6(address);
-      return mapped ? parseIPv4(mapped) : null;
-    })();
-
-  if (ipv4 !== null) {
-    return IPV4_BLOCKED_RANGES.some(
-      ({ network, mask }) => (ipv4 & mask) === (network & mask)
-    );
-  }
+  const ipv4 = parseIPv4(address);
+  if (ipv4 !== null) return isBlockedIPv4Value(ipv4);
 
   const ipv6 = parseIPv6(address);
   if (ipv6 === null) return true;
+
+  const embedded = embeddedIPv4Value(ipv6);
+  if (embedded !== null && isBlockedIPv4Value(embedded)) return true;
 
   return IPV6_BLOCKED_RANGES.some(({ network, prefix }) =>
     ipv6MatchesPrefix(ipv6, network, prefix)
