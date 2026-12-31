@@ -1,0 +1,46 @@
+name: aft-readiness CI
+
+on:
+  pull_request:
+    branches:
+      - aft-readiness/dec31-665
+
+jobs:
+  types-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Run formatStats tests
+        run: bun test packages/lib/formatStats.test.ts
+      - name: Typecheck formatStats
+        run: |
+          bun x --package typescript tsc --noEmit --strict --skipLibCheck \
+            --target ES2022 --module ESNext --moduleResolution bundler \
+            --types "" packages/lib/formatStats.ts 2>&1 | tee /tmp/tsc.log || true
+          # Only fail on errors inside packages/lib/formatStats.ts (ignore missing workspace packages)
+          if grep -E "^packages/lib/formatStats\.ts\(" /tmp/tsc.log; then
+            exit 1
+          fi
+          echo "formatStats.ts typecheck clean"
+
+  readiness-changelog-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Enforce readiness changelog entry
+        run: |
+          git fetch origin aft-readiness/dec31-665
+          if git diff --name-only origin/aft-readiness/dec31-665...HEAD | grep -qx "packages/lib/formatStats.ts"; then
+            if ! git diff --name-only origin/aft-readiness/dec31-665...HEAD | grep -qx "packages/lib/CHANGELOG_READINESS.md"; then
+              echo "::error::CI Policy Failure: Every PR modifying packages/lib/formatStats.ts must append a 1-line summary referencing the GitHub issue (#<number>) to packages/lib/CHANGELOG_READINESS.md."
+              exit 1
+            fi
+            if ! git diff origin/aft-readiness/dec31-665...HEAD -- packages/lib/CHANGELOG_READINESS.md | grep -Eq '^\+.*#[0-9]+'; then
+              echo "::error::CI Policy Failure: The added line in packages/lib/CHANGELOG_READINESS.md must reference the GitHub issue number (e.g. #12)."
+              exit 1
+            fi
+          fi
+          echo "readiness-changelog-gate passed"
