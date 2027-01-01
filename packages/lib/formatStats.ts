@@ -42,4 +42,4 @@ export const hasOptimisticLink = (
 
 export const anyPreservationPending = (
   links: (Partial<Link> | LinkIncludingShortenedCollectionAndTags)[]
-) => !hasOptimisticLink(links) && links.some(isPreservationPending);
+) => links.some(isPreservationPending);
